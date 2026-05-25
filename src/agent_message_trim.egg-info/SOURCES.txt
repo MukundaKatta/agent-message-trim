@@ -1,0 +1,11 @@
+LICENSE
+README.md
+pyproject.toml
+src/agent_message_trim/__init__.py
+src/agent_message_trim/core.py
+src/agent_message_trim/py.typed
+src/agent_message_trim.egg-info/PKG-INFO
+src/agent_message_trim.egg-info/SOURCES.txt
+src/agent_message_trim.egg-info/dependency_links.txt
+src/agent_message_trim.egg-info/top_level.txt
+tests/test_trim.py
