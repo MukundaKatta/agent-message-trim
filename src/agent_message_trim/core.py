@@ -85,32 +85,57 @@ def _tool_result_ids(msg: dict[str, Any]) -> set[str]:
 def _group_pairs(messages: list[dict[str, Any]]) -> list[list[dict[str, Any]]]:
     """Group messages into atomic units that must be kept or dropped together.
 
-    A tool_use message and its matching tool_result message(s) form one group.
-    System messages and plain turns are each their own group.
+    A ``tool_use`` message and the ``tool_result`` message(s) that reference its
+    ids form one group, *even if other messages appear between them*. System
+    messages and plain turns are each their own group.
+
+    Grouping is driven by the tool-call ids rather than positional adjacency:
+    any two messages linked (directly or transitively) by a shared tool id are
+    placed in the same group. This guarantees a ``tool_result`` is never kept
+    without its originating ``tool_use`` (and vice versa) after trimming, which
+    is exactly the invariant Anthropic-style APIs require. Each resulting group
+    appears in the position of its earliest member so overall ordering is
+    preserved.
     """
+    n = len(messages)
+
+    # Map every tool id to the indices of messages that mention it (as either a
+    # tool_use or a tool_result). Messages sharing an id must group together.
+    id_to_indices: dict[str, list[int]] = {}
+    for idx, msg in enumerate(messages):
+        for tid in _tool_use_ids(msg) | _tool_result_ids(msg):
+            id_to_indices.setdefault(tid, []).append(idx)
+
+    # Union-find over message indices.
+    parent = list(range(n))
+
+    def find(x: int) -> int:
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(a: int, b: int) -> None:
+        ra, rb = find(a), find(b)
+        if ra != rb:
+            # Keep the smaller root so groups stay anchored to their earliest
+            # message, preserving conversation order.
+            parent[max(ra, rb)] = min(ra, rb)
+
+    for indices in id_to_indices.values():
+        first = indices[0]
+        for other in indices[1:]:
+            union(first, other)
+
+    # Collect members per group root, preserving original order within a group.
+    members: dict[int, list[int]] = {}
+    for idx in range(n):
+        members.setdefault(find(idx), []).append(idx)
+
+    # Emit groups ordered by their earliest member (the root index).
     groups: list[list[dict[str, Any]]] = []
-    i = 0
-    while i < len(messages):
-        msg = messages[i]
-        use_ids = _tool_use_ids(msg)
-        if use_ids and i + 1 < len(messages):
-            # Look ahead: next message(s) may be tool_result(s)
-            group = [msg]
-            j = i + 1
-            remaining_ids = set(use_ids)
-            while j < len(messages) and remaining_ids:
-                result_ids = _tool_result_ids(messages[j])
-                if result_ids & remaining_ids:
-                    group.append(messages[j])
-                    remaining_ids -= result_ids
-                    j += 1
-                else:
-                    break
-            groups.append(group)
-            i = j
-        else:
-            groups.append([msg])
-            i += 1
+    for root in sorted(members):
+        groups.append([messages[i] for i in members[root]])
     return groups
 
 
@@ -155,17 +180,23 @@ def trim_messages(
 ) -> TrimResult:
     """Trim a conversation to fit within *max_tokens*.
 
-    Tool_use / tool_result pairs are always kept or dropped together so the
-    conversation stays valid for Anthropic-style APIs.
+    ``tool_use`` / ``tool_result`` pairs are always kept or dropped together so
+    the conversation stays valid for Anthropic-style APIs. Pairs are matched by
+    their tool-call ids, so a ``tool_result`` is never separated from its
+    originating ``tool_use`` even if other messages appear between them.
 
     Args:
-        messages: list of message dicts (role + content).
+        messages: list of message dicts (role + content). The input list is not
+            mutated; the result holds a fresh list.
         max_tokens: maximum estimated token budget.
         keep_system: if True, system-role messages are always kept and never
             dropped (they are not counted against the budget for drop purposes).
         strategy: how to drop messages when over budget.
-            ``"drop_oldest"`` (default) — drop from the front of the list.
-            ``"drop_middle"`` — keep first and last groups, drop from the middle.
+            ``"drop_oldest"`` (default) — drop whole groups from the front,
+            keeping the most recent turns.
+            ``"drop_middle"`` — keep the first and last groups and drop from the
+            interior outward, preserving both the opening context and the most
+            recent turn.
         count_tokens: optional custom token counter; receives a string, returns int.
             Defaults to the built-in estimator.
 
@@ -173,8 +204,9 @@ def trim_messages(
         TrimResult with the trimmed list and metadata.
 
     Raises:
-        AgentMessageTrimError: if strategy is not recognised, or if even after
-            dropping all non-system messages the budget cannot be met.
+        AgentMessageTrimError: if ``strategy`` is not recognised, or if even
+            after dropping every droppable group the kept (pinned) messages
+            still exceed ``max_tokens``.
     """
     if strategy not in ("drop_oldest", "drop_middle"):
         raise AgentMessageTrimError(
@@ -269,22 +301,37 @@ def _drop_middle(
     group_tokens: list[int],
     budget: int,
 ) -> list[list[dict[str, Any]]]:
-    """Keep first and last groups; drop from the middle outward."""
-    if not groups:
+    """Keep the first and last groups; drop from the middle outward.
+
+    The first group (typically the opening turn or pinned context) and the last
+    group (the most recent turn) are preserved whenever possible. Groups are
+    removed from the interior, starting nearest the middle and working toward
+    the two ends, until the kept groups fit within *budget*.
+
+    If even the first and last groups together exceed *budget*, the interior is
+    fully removed and only those two endpoints remain (the caller decides what
+    to do when that is still over budget).
+    """
+    if len(groups) <= 2:
         return groups
+
+    n = len(groups)
+    # Endpoints are always kept; the interior indices are candidates to drop.
+    keep = [True] * n
     total = sum(group_tokens)
-    lo, hi = 0, len(groups) - 1
-    # Alternate dropping from the second-oldest and second-newest
-    drop_from_lo = True
-    while total > budget and lo < hi:
-        if drop_from_lo:
-            lo += 1
-            total -= group_tokens[lo - 1]
-        else:
-            hi -= 1
-            total -= group_tokens[hi + 1]
-        drop_from_lo = not drop_from_lo
-    return groups[lo : hi + 1]
+
+    # Order interior indices by distance from the centre so we drop the
+    # middle-most groups first and expand outward toward the endpoints.
+    centre = (n - 1) / 2
+    interior = sorted(range(1, n - 1), key=lambda i: abs(i - centre))
+
+    for i in interior:
+        if total <= budget:
+            break
+        keep[i] = False
+        total -= group_tokens[i]
+
+    return [g for g, k in zip(groups, keep) if k]
 
 
 # ---------------------------------------------------------------------------
